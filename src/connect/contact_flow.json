@@ -1,0 +1,175 @@
+{
+  "Version": "2019-10-30",
+  "StartAction": "Welcome",
+  "Metadata": {
+    "entryPointPosition": {"x": 68, "y": 115},
+    "snapToGrid": false,
+    "name": "SecureBank AI Contact Flow",
+    "description": "Banking AI customer care flow using Bedrock Agent + Nova Sonic + Lex V2"
+  },
+  "Actions": [
+    {
+      "Identifier": "Welcome",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "Welcome to SecureBank. I'm Aria, your AI banking assistant. Please hold while I connect you.",
+        "TextToSpeechType": "neural",
+        "VoiceId": "Ruth"
+      },
+      "Transitions": {
+        "NextAction": "SetCallAttributes",
+        "Errors": [{"NextAction": "ErrorMessage", "ErrorType": "NoMatchingError"}]
+      }
+    },
+    {
+      "Identifier": "SetCallAttributes",
+      "Type": "UpdateContactAttributes",
+      "Parameters": {
+        "Attributes": {
+          "channel": "voice",
+          "botName": "SecureBank-AI",
+          "brand": "SecureBank"
+        }
+      },
+      "Transitions": {
+        "NextAction": "ConnectToLexBot",
+        "Errors": [{"NextAction": "ConnectToLexBot", "ErrorType": "NoMatchingError"}]
+      }
+    },
+    {
+      "Identifier": "ConnectToLexBot",
+      "Type": "ConnectParticipantWithLexBot",
+      "Parameters": {
+        "BotAliasArn": "{{LexBotAliasArn}}",
+        "InitialText": "How can I help you today?",
+        "SessionAttributes": {
+          "channel": "voice",
+          "callerId": "{{SystemEndpoint.Address}}"
+        }
+      },
+      "Transitions": {
+        "NextAction": "CheckBotResult",
+        "Errors": [
+          {"NextAction": "BotError", "ErrorType": "NoMatchingError"}
+        ],
+        "Conditions": [
+          {"NextAction": "TransferToAgent", "Condition": {"Operator": "Equals", "Operand": "SpeakToAgent"}},
+          {"NextAction": "GoodbyeMessage", "Condition": {"Operator": "Equals", "Operand": "Goodbye"}}
+        ]
+      }
+    },
+    {
+      "Identifier": "CheckBotResult",
+      "Type": "CheckAttribute",
+      "Parameters": {
+        "Attribute": "transferToAgent",
+        "Namespace": "Lex",
+        "Conditions": [
+          {"NextAction": "TransferToAgent", "Condition": {"Operator": "Equals", "Operand": "true"}}
+        ]
+      },
+      "Transitions": {
+        "NextAction": "ContinueConversation",
+        "Errors": [{"NextAction": "GoodbyeMessage", "ErrorType": "NoMatchingError"}]
+      }
+    },
+    {
+      "Identifier": "ContinueConversation",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "Is there anything else I can help you with?",
+        "TextToSpeechType": "neural",
+        "VoiceId": "Ruth"
+      },
+      "Transitions": {
+        "NextAction": "ConnectToLexBot",
+        "Errors": [{"NextAction": "GoodbyeMessage", "ErrorType": "NoMatchingError"}]
+      }
+    },
+    {
+      "Identifier": "TransferToAgent",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "I'll connect you to one of our customer service specialists now. Please hold for a moment.",
+        "TextToSpeechType": "neural",
+        "VoiceId": "Ruth"
+      },
+      "Transitions": {
+        "NextAction": "TransferToQueue",
+        "Errors": [{"NextAction": "GoodbyeMessage", "ErrorType": "NoMatchingError"}]
+      }
+    },
+    {
+      "Identifier": "TransferToQueue",
+      "Type": "TransferContactToQueue",
+      "Parameters": {
+        "QueueId": "{{AgentQueue}}"
+      },
+      "Transitions": {
+        "NextAction": "GoodbyeMessage",
+        "Errors": [
+          {"NextAction": "NoAgentsAvailable", "ErrorType": "QueueAtCapacity"},
+          {"NextAction": "NoAgentsAvailable", "ErrorType": "NoMatchingError"}
+        ]
+      }
+    },
+    {
+      "Identifier": "NoAgentsAvailable",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "I'm sorry, all our representatives are currently busy. Our business hours are Monday to Friday, 8 AM to 8 PM Eastern. Please call back or visit our website at securebank.com. Thank you for banking with SecureBank.",
+        "TextToSpeechType": "neural",
+        "VoiceId": "Ruth"
+      },
+      "Transitions": {
+        "NextAction": "GoodbyeMessage",
+        "Errors": [{"NextAction": "DisconnectCall", "ErrorType": "NoMatchingError"}]
+      }
+    },
+    {
+      "Identifier": "GoodbyeMessage",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "Thank you for banking with SecureBank. Have a wonderful day! Goodbye.",
+        "TextToSpeechType": "neural",
+        "VoiceId": "Ruth"
+      },
+      "Transitions": {
+        "NextAction": "DisconnectCall",
+        "Errors": [{"NextAction": "DisconnectCall", "ErrorType": "NoMatchingError"}]
+      }
+    },
+    {
+      "Identifier": "BotError",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "I'm experiencing a technical issue. Let me connect you to a representative.",
+        "TextToSpeechType": "neural",
+        "VoiceId": "Ruth"
+      },
+      "Transitions": {
+        "NextAction": "TransferToAgent",
+        "Errors": [{"NextAction": "GoodbyeMessage", "ErrorType": "NoMatchingError"}]
+      }
+    },
+    {
+      "Identifier": "ErrorMessage",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "I'm sorry, I encountered an issue. Please try again.",
+        "TextToSpeechType": "neural",
+        "VoiceId": "Ruth"
+      },
+      "Transitions": {
+        "NextAction": "DisconnectCall",
+        "Errors": [{"NextAction": "DisconnectCall", "ErrorType": "NoMatchingError"}]
+      }
+    },
+    {
+      "Identifier": "DisconnectCall",
+      "Type": "DisconnectParticipant",
+      "Parameters": {},
+      "Transitions": {}
+    }
+  ]
+}

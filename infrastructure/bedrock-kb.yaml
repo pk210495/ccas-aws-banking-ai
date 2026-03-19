@@ -1,0 +1,300 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CCAS-AWS Banking AI — Bedrock Knowledge Base with OpenSearch Serverless'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: ccas-banking
+
+  EmbeddingModel:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+    AllowedValues:
+      - amazon.titan-embed-text-v2:0
+      - cohere.embed-english-v3
+      - cohere.embed-multilingual-v3
+
+  ChunkSize:
+    Type: Number
+    Default: 512
+    MinValue: 100
+    MaxValue: 8192
+
+  ChunkOverlap:
+    Type: Number
+    Default: 51
+
+Resources:
+
+  # ─── OpenSearch Serverless ───────────────────────────────────────────────────
+  OpenSearchEncryptionPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-enc-policy'
+      Type: encryption
+      Policy: !Sub |
+        {
+          "Rules": [
+            {
+              "ResourceType": "collection",
+              "Resource": ["collection/${ProjectName}-kb"]
+            }
+          ],
+          "AWSOwnedKey": true
+        }
+
+  OpenSearchNetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-net-policy'
+      Type: network
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${ProjectName}-kb"]
+              },
+              {
+                "ResourceType": "dashboard",
+                "Resource": ["collection/${ProjectName}-kb"]
+              }
+            ],
+            "AllowFromPublic": true
+          }
+        ]
+
+  OpenSearchDataAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-data-policy'
+      Type: data
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "index",
+                "Resource": ["index/${ProjectName}-kb/*"],
+                "Permission": [
+                  "aoss:CreateIndex",
+                  "aoss:DeleteIndex",
+                  "aoss:DescribeIndex",
+                  "aoss:ReadDocument",
+                  "aoss:WriteDocument",
+                  "aoss:UpdateIndex"
+                ]
+              },
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${ProjectName}-kb"],
+                "Permission": [
+                  "aoss:CreateCollectionItems",
+                  "aoss:DeleteCollectionItems",
+                  "aoss:UpdateCollectionItems",
+                  "aoss:DescribeCollectionItems"
+                ]
+              }
+            ],
+            "Principal": [
+              "arn:aws:iam::${AWS::AccountId}:root",
+              "${BedrockKBRoleArn}"
+            ]
+          }
+        ]
+
+  OpenSearchCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    DependsOn:
+      - OpenSearchEncryptionPolicy
+      - OpenSearchNetworkPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-kb'
+      Type: VECTORSEARCH
+      Description: !Sub 'Vector store for ${ProjectName} banking knowledge base'
+
+  # ─── Custom Resource: Initialize OpenSearch Vector Index ─────────────────────
+  OpenSearchIndexLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: OpenSearchAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: aoss:APIAccessAll
+                Resource: !Sub 'arn:aws:aoss:${AWS::Region}:${AWS::AccountId}:collection/*'
+
+  OpenSearchIndexFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-os-index-init'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt OpenSearchIndexLambdaRole.Arn
+      Timeout: 120
+      MemorySize: 256
+      Environment:
+        Variables:
+          COLLECTION_ENDPOINT: !GetAtt OpenSearchCollection.CollectionEndpoint
+          INDEX_NAME: !Sub '${ProjectName}-vectors'
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import urllib3
+          import cfnresponse
+          import os
+          from botocore.auth import SigV4Auth
+          from botocore.awsrequest import AWSRequest
+
+          def handler(event, context):
+              if event['RequestType'] == 'Delete':
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                  return
+
+              endpoint = os.environ['COLLECTION_ENDPOINT']
+              index_name = os.environ['INDEX_NAME']
+
+              index_body = {
+                  "settings": {
+                      "index": {
+                          "knn": True,
+                          "knn.algo_param.ef_search": 512
+                      }
+                  },
+                  "mappings": {
+                      "properties": {
+                          "AMAZON_BEDROCK_METADATA": {"type": "text", "index": False},
+                          "AMAZON_BEDROCK_TEXT_CHUNK": {"type": "text"},
+                          "bedrock-knowledge-base-default-vector": {
+                              "type": "knn_vector",
+                              "dimension": 1024,
+                              "method": {
+                                  "name": "hnsw",
+                                  "engine": "faiss",
+                                  "parameters": {
+                                      "ef_construction": 512,
+                                      "m": 16
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+
+              session = boto3.Session()
+              credentials = session.get_credentials()
+              region = os.environ.get('AWS_REGION', 'us-east-1')
+
+              url = f"https://{endpoint}/{index_name}"
+              body = json.dumps(index_body)
+
+              request = AWSRequest(method='PUT', url=url,
+                                   data=body, headers={'Content-Type': 'application/json'})
+              SigV4Auth(credentials, 'aoss', region).add_auth(request)
+
+              http = urllib3.PoolManager()
+              response = http.request(
+                  'PUT', url, body=body,
+                  headers=dict(request.headers)
+              )
+
+              print(f"Index creation response: {response.status} - {response.data}")
+              cfnresponse.send(event, context, cfnresponse.SUCCESS,
+                               {'IndexName': index_name})
+
+  OpenSearchIndex:
+    Type: AWS::CloudFormation::CustomResource
+    DependsOn: OpenSearchCollection
+    Properties:
+      ServiceToken: !GetAtt OpenSearchIndexFunction.Arn
+
+  # ─── Bedrock Knowledge Base ───────────────────────────────────────────────────
+  BankingKnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    DependsOn: OpenSearchIndex
+    Properties:
+      Name: !Sub '${ProjectName}-banking-kb'
+      Description: 'Banking knowledge base for SecureBank customer care AI'
+      RoleArn: !Sub
+        - 'arn:aws:iam::${AWS::AccountId}:role/${ProjectName}-bedrock-kb-role'
+        - ProjectName: !Ref ProjectName
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModel}'
+          EmbeddingModelConfiguration:
+            BedrockEmbeddingModelConfiguration:
+              Dimensions: 1024
+      StorageConfiguration:
+        Type: OPENSEARCH_SERVERLESS
+        OpensearchServerlessConfiguration:
+          CollectionArn: !GetAtt OpenSearchCollection.Arn
+          VectorIndexName: !Sub '${ProjectName}-vectors'
+          FieldMapping:
+            VectorField: bedrock-knowledge-base-default-vector
+            TextField: AMAZON_BEDROCK_TEXT_CHUNK
+            MetadataField: AMAZON_BEDROCK_METADATA
+
+  # ─── Knowledge Base Data Source ───────────────────────────────────────────────
+  BankingKBDataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      KnowledgeBaseId: !Ref BankingKnowledgeBase
+      Name: !Sub '${ProjectName}-banking-docs'
+      Description: 'Banking documents: products, FAQs, policies'
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !Sub 'arn:aws:s3:::${ProjectName}-kb-${AWS::AccountId}-${AWS::Region}'
+          InclusionPrefixes:
+            - content/
+      VectorIngestionConfiguration:
+        ChunkingConfiguration:
+          ChunkingStrategy: FIXED_SIZE
+          FixedSizeChunkingConfiguration:
+            MaxTokens: !Ref ChunkSize
+            OverlapPercentage: 10
+
+Parameters:
+  BedrockKBRoleArn:
+    Type: String
+    Default: ''
+
+Outputs:
+  KnowledgeBaseId:
+    Value: !Ref BankingKnowledgeBase
+    Export:
+      Name: !Sub '${ProjectName}-kb-id'
+
+  KnowledgeBaseArn:
+    Value: !GetAtt BankingKnowledgeBase.KnowledgeBaseArn
+    Export:
+      Name: !Sub '${ProjectName}-kb-arn'
+
+  DataSourceId:
+    Value: !Ref BankingKBDataSource
+    Export:
+      Name: !Sub '${ProjectName}-kb-datasource-id'
+
+  OpenSearchCollectionEndpoint:
+    Value: !GetAtt OpenSearchCollection.CollectionEndpoint
+    Export:
+      Name: !Sub '${ProjectName}-os-endpoint'
+
+  OpenSearchCollectionArn:
+    Value: !GetAtt OpenSearchCollection.Arn
+    Export:
+      Name: !Sub '${ProjectName}-os-arn'

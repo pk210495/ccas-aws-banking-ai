@@ -1,0 +1,460 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CCAS-AWS Banking AI — Voice Channel: Amazon Connect + Lex V2 + Nova Sonic'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: ccas-banking
+
+  AgentId:
+    Type: String
+    Description: Bedrock Agent ID
+
+  AgentAliasId:
+    Type: String
+    Description: Bedrock Agent Alias ID
+
+  ArtifactsBucket:
+    Type: String
+    Description: S3 bucket for Lambda artifacts
+
+  NovaSonicLambdaRoleArn:
+    Type: String
+    Description: IAM Role ARN for Nova Sonic Lambda
+
+  ConnectLambdaRoleArn:
+    Type: String
+    Description: IAM Role ARN for Connect Lambda
+
+  SessionTableName:
+    Type: String
+    Description: DynamoDB session table name
+
+  ConversationTableName:
+    Type: String
+    Description: DynamoDB conversation table name
+
+  AudioBucketName:
+    Type: String
+    Description: S3 bucket for audio files
+
+Resources:
+
+  # ─── Nova Sonic Handler Lambda ────────────────────────────────────────────────
+  # Handles real-time bidirectional audio streaming with Nova Sonic
+  NovaSonicHandlerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-nova-sonic-handler'
+      Runtime: python3.12
+      Handler: handler.handler
+      Role: !Ref NovaSonicLambdaRoleArn
+      Timeout: 300
+      MemorySize: 1024
+      Environment:
+        Variables:
+          PROJECT_NAME: !Ref ProjectName
+          AGENT_ID: !Ref AgentId
+          AGENT_ALIAS_ID: !Ref AgentAliasId
+          SESSION_TABLE: !Ref SessionTableName
+          CONVERSATION_TABLE: !Ref ConversationTableName
+          AUDIO_BUCKET: !Ref AudioBucketName
+          NOVA_SONIC_MODEL_ID: amazon.nova-sonic-v1:0
+          AWS_REGION_NAME: !Ref AWS::Region
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: lambda/nova-sonic-handler.zip
+
+  NovaSonicHandlerVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref NovaSonicHandlerFunction
+
+  NovaSonicHandlerAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref NovaSonicHandlerFunction
+      FunctionVersion: !GetAtt NovaSonicHandlerVersion.Version
+      Name: prod
+      ProvisionedConcurrencyConfig:
+        ProvisionedConcurrentExecutions: 2
+
+  # ─── Connect Integration Lambda ───────────────────────────────────────────────
+  # Bridges Amazon Connect/Lex to Bedrock Agent
+  ConnectAgentBridgeFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-connect-bridge'
+      Runtime: python3.12
+      Handler: handler.handler
+      Role: !Ref ConnectLambdaRoleArn
+      Timeout: 30
+      MemorySize: 512
+      Environment:
+        Variables:
+          PROJECT_NAME: !Ref ProjectName
+          AGENT_ID: !Ref AgentId
+          AGENT_ALIAS_ID: !Ref AgentAliasId
+          SESSION_TABLE: !Ref SessionTableName
+          CONVERSATION_TABLE: !Ref ConversationTableName
+          NOVA_SONIC_FUNCTION: !Ref NovaSonicHandlerFunction
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: lambda/connect-integration.zip
+
+  ConnectAgentBridgeVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref ConnectAgentBridgeFunction
+
+  ConnectAgentBridgeAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref ConnectAgentBridgeFunction
+      FunctionVersion: !GetAtt ConnectAgentBridgeVersion.Version
+      Name: prod
+      ProvisionedConcurrencyConfig:
+        ProvisionedConcurrentExecutions: 2
+
+  ConnectBridgePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ConnectAgentBridgeFunction
+      Action: lambda:InvokeFunction
+      Principal: lex.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  # ─── Lex V2 Bot ───────────────────────────────────────────────────────────────
+  LexBotRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-lex-bot-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lexv2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LexBotPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - polly:SynthesizeSpeech
+                  - comprehend:DetectSentiment
+                  - lambda:InvokeFunction
+                Resource: '*'
+
+  BankingLexBot:
+    Type: AWS::Lex::Bot
+    Properties:
+      Name: !Sub '${ProjectName}-banking-bot'
+      Description: 'SecureBank AI voice bot powered by Bedrock'
+      RoleArn: !GetAtt LexBotRole.Arn
+      DataPrivacy:
+        ChildDirected: false
+      IdleSessionTTLInSeconds: 300
+      BotLocales:
+        - LocaleId: en_US
+          Description: 'English (US) locale'
+          NluConfidenceThreshold: 0.40
+          VoiceSettings:
+            VoiceId: Ruth
+            Engine: neural
+          SlotTypes:
+            - Name: AccountType
+              Description: 'Bank account types'
+              ValueSelectionSetting:
+                ResolutionStrategy: ORIGINAL_VALUE
+              SlotTypeValues:
+                - SampleValue:
+                    Value: checking
+                  Synonyms:
+                    - Value: current
+                    - Value: checking account
+                - SampleValue:
+                    Value: savings
+                  Synonyms:
+                    - Value: savings account
+                    - Value: save
+                - SampleValue:
+                    Value: credit
+                  Synonyms:
+                    - Value: credit card
+                    - Value: credit account
+            - Name: CardType
+              Description: 'Card types'
+              ValueSelectionSetting:
+                ResolutionStrategy: ORIGINAL_VALUE
+              SlotTypeValues:
+                - SampleValue:
+                    Value: debit
+                  Synonyms:
+                    - Value: debit card
+                - SampleValue:
+                    Value: credit
+                  Synonyms:
+                    - Value: credit card
+            - Name: LoanType
+              Description: 'Types of loans'
+              ValueSelectionSetting:
+                ResolutionStrategy: ORIGINAL_VALUE
+              SlotTypeValues:
+                - SampleValue:
+                    Value: personal
+                - SampleValue:
+                    Value: home
+                  Synonyms:
+                    - Value: mortgage
+                    - Value: house loan
+                - SampleValue:
+                    Value: auto
+                  Synonyms:
+                    - Value: car loan
+                    - Value: vehicle loan
+                - SampleValue:
+                    Value: student
+                - SampleValue:
+                    Value: business
+          Intents:
+            - Name: Welcome
+              Description: 'Greeting and initial interaction'
+              SampleUtterances:
+                - Utterance: 'hello'
+                - Utterance: 'hi'
+                - Utterance: 'good morning'
+                - Utterance: 'good afternoon'
+                - Utterance: 'I need help'
+                - Utterance: 'help me'
+              FulfillmentCodeHook:
+                Enabled: true
+
+            - Name: CheckBalance
+              Description: 'Check account balance'
+              SampleUtterances:
+                - Utterance: 'what is my balance'
+                - Utterance: 'check my balance'
+                - Utterance: 'how much money do I have'
+                - Utterance: 'account balance'
+                - Utterance: 'what is my {AccountType} balance'
+                - Utterance: 'balance in my {AccountType} account'
+                - Utterance: 'how much is in my savings'
+                - Utterance: 'checking account balance please'
+              Slots:
+                - Name: AccountType
+                  Description: 'Type of account'
+                  SlotTypeName: AccountType
+                  ValueElicitationSetting:
+                    SlotConstraint: Optional
+                    PromptSpecification:
+                      MessageGroupsList:
+                        - Message:
+                            PlainTextMessage:
+                              Value: 'Which account would you like to check — checking, savings, or credit?'
+                      MaxRetries: 2
+              FulfillmentCodeHook:
+                Enabled: true
+
+            - Name: TransactionHistory
+              Description: 'View recent transactions'
+              SampleUtterances:
+                - Utterance: 'show my transactions'
+                - Utterance: 'recent transactions'
+                - Utterance: 'what are my recent transactions'
+                - Utterance: 'last transactions'
+                - Utterance: 'transaction history'
+                - Utterance: 'what did I spend recently'
+              Slots:
+                - Name: AccountType
+                  SlotTypeName: AccountType
+                  ValueElicitationSetting:
+                    SlotConstraint: Optional
+                    PromptSpecification:
+                      MessageGroupsList:
+                        - Message:
+                            PlainTextMessage:
+                              Value: 'Which account transactions would you like to see?'
+                      MaxRetries: 2
+              FulfillmentCodeHook:
+                Enabled: true
+
+            - Name: TransferFunds
+              Description: 'Transfer money between accounts'
+              SampleUtterances:
+                - Utterance: 'transfer money'
+                - Utterance: 'move money'
+                - Utterance: 'send money'
+                - Utterance: 'transfer funds'
+                - Utterance: 'I want to transfer'
+              FulfillmentCodeHook:
+                Enabled: true
+
+            - Name: CardServices
+              Description: 'Card lock, unlock, report lost/stolen'
+              SampleUtterances:
+                - Utterance: 'lock my card'
+                - Utterance: 'block my card'
+                - Utterance: 'freeze my card'
+                - Utterance: 'unlock my card'
+                - Utterance: 'my card is lost'
+                - Utterance: 'my card was stolen'
+                - Utterance: 'lost my card'
+                - Utterance: 'stolen card'
+                - Utterance: 'card services'
+                - Utterance: 'deactivate my card'
+              FulfillmentCodeHook:
+                Enabled: true
+
+            - Name: LoanInformation
+              Description: 'Loan rates, eligibility, and status'
+              SampleUtterances:
+                - Utterance: 'loan information'
+                - Utterance: 'loan rates'
+                - Utterance: 'apply for a loan'
+                - Utterance: 'loan eligibility'
+                - Utterance: 'how much can I borrow'
+                - Utterance: 'personal loan'
+                - Utterance: 'home loan rates'
+                - Utterance: 'mortgage rates'
+                - Utterance: 'check my loan status'
+              Slots:
+                - Name: LoanType
+                  SlotTypeName: LoanType
+                  ValueElicitationSetting:
+                    SlotConstraint: Optional
+                    PromptSpecification:
+                      MessageGroupsList:
+                        - Message:
+                            PlainTextMessage:
+                              Value: 'What type of loan are you interested in — personal, home, auto, student, or business?'
+                      MaxRetries: 2
+              FulfillmentCodeHook:
+                Enabled: true
+
+            - Name: DisputeTransaction
+              Description: 'File a transaction dispute'
+              SampleUtterances:
+                - Utterance: 'dispute a transaction'
+                - Utterance: 'unauthorized charge'
+                - Utterance: 'I did not make this purchase'
+                - Utterance: 'incorrect charge on my account'
+                - Utterance: 'file a dispute'
+                - Utterance: 'chargeback'
+              FulfillmentCodeHook:
+                Enabled: true
+
+            - Name: GeneralQuery
+              Description: 'General banking questions and FAQs'
+              SampleUtterances:
+                - Utterance: 'what are your hours'
+                - Utterance: 'where is the nearest branch'
+                - Utterance: 'what are your fees'
+                - Utterance: 'how do I open an account'
+                - Utterance: 'interest rates'
+                - Utterance: 'bank information'
+              FulfillmentCodeHook:
+                Enabled: true
+
+            - Name: SpeakToAgent
+              Description: 'Escalate to human agent'
+              SampleUtterances:
+                - Utterance: 'speak to an agent'
+                - Utterance: 'speak to a human'
+                - Utterance: 'transfer to agent'
+                - Utterance: 'I want to speak with someone'
+                - Utterance: 'customer service representative'
+                - Utterance: 'human please'
+                - Utterance: 'real person'
+              FulfillmentCodeHook:
+                Enabled: false
+
+            - Name: Goodbye
+              Description: 'End conversation'
+              SampleUtterances:
+                - Utterance: 'goodbye'
+                - Utterance: 'bye'
+                - Utterance: 'that is all'
+                - Utterance: 'nothing else'
+                - Utterance: 'thank you goodbye'
+                - Utterance: 'no thank you'
+              FulfillmentCodeHook:
+                Enabled: false
+
+            - Name: FallbackIntent
+              Description: 'Default fallback'
+              ParentIntentSignature: AMAZON.FallbackIntent
+              FulfillmentCodeHook:
+                Enabled: true
+
+      AutoBuildBotLocales: true
+
+  BankingLexBotVersion:
+    Type: AWS::Lex::BotVersion
+    Properties:
+      BotId: !Ref BankingLexBot
+      BotVersionLocaleSpecification:
+        - LocaleId: en_US
+          BotVersionLocaleDetails:
+            SourceBotVersion: DRAFT
+
+  BankingLexBotAlias:
+    Type: AWS::Lex::BotAlias
+    Properties:
+      BotId: !Ref BankingLexBot
+      BotAliasName: prod
+      BotVersion: !GetAtt BankingLexBotVersion.BotVersion
+      BotAliasLocaleSettings:
+        - LocaleId: en_US
+          BotAliasLocaleSetting:
+            Enabled: true
+            CodeHookSpecification:
+              LambdaCodeHook:
+                LambdaArn: !GetAtt ConnectAgentBridgeFunction.Arn
+                CodeHookInterfaceVersion: '1.0'
+      SentimentAnalysisSettings:
+        DetectSentiment: true
+
+  # ─── CloudWatch Alarms ────────────────────────────────────────────────────────
+  NovaSonicErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-voice-errors'
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref NovaSonicHandlerFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+
+Outputs:
+  NovaSonicFunctionArn:
+    Value: !GetAtt NovaSonicHandlerFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-nova-sonic-fn-arn'
+
+  ConnectBridgeFunctionArn:
+    Value: !GetAtt ConnectAgentBridgeFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-connect-bridge-fn-arn'
+
+  LexBotId:
+    Value: !Ref BankingLexBot
+    Export:
+      Name: !Sub '${ProjectName}-lex-bot-id'
+
+  LexBotAliasId:
+    Value: !GetAtt BankingLexBotAlias.BotAliasId
+    Export:
+      Name: !Sub '${ProjectName}-lex-bot-alias-id'
+
+  LexBotArn:
+    Value: !GetAtt BankingLexBot.Arn
+    Export:
+      Name: !Sub '${ProjectName}-lex-bot-arn'

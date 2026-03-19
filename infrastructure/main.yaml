@@ -1,0 +1,136 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CCAS-AWS Banking AI — Master Nested Stack'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: ccas-banking
+    Description: Project name prefix for all resources
+
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+
+  OrchestrationModel:
+    Type: String
+    Default: anthropic.claude-sonnet-4-5
+    Description: Bedrock Agent orchestration model
+
+  EmbeddingModel:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+
+  TemplatesBucket:
+    Type: String
+    Description: S3 bucket where nested CFN templates are stored
+
+  ArtifactsBucket:
+    Type: String
+    Description: S3 bucket for Lambda deployment artifacts
+
+Resources:
+
+  # ─── Stack 1: Foundation ─────────────────────────────────────────────────────
+  FoundationStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub 'https://${TemplatesBucket}.s3.${AWS::Region}.amazonaws.com/infrastructure/foundation.yaml'
+      Parameters:
+        ProjectName: !Ref ProjectName
+        Environment: !Ref Environment
+      TimeoutInMinutes: 15
+
+  # ─── Stack 2: Knowledge Base ─────────────────────────────────────────────────
+  KnowledgeBaseStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn: FoundationStack
+    Properties:
+      TemplateURL: !Sub 'https://${TemplatesBucket}.s3.${AWS::Region}.amazonaws.com/infrastructure/bedrock-kb.yaml'
+      Parameters:
+        ProjectName: !Ref ProjectName
+        EmbeddingModel: !Ref EmbeddingModel
+        BedrockKBRoleArn: !GetAtt FoundationStack.Outputs.BedrockKBRoleArn
+      TimeoutInMinutes: 20
+
+  # ─── Stack 3: Bedrock Agent ───────────────────────────────────────────────────
+  BedrockAgentStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn: KnowledgeBaseStack
+    Properties:
+      TemplateURL: !Sub 'https://${TemplatesBucket}.s3.${AWS::Region}.amazonaws.com/infrastructure/bedrock-agent.yaml'
+      Parameters:
+        ProjectName: !Ref ProjectName
+        OrchestrationModel: !Ref OrchestrationModel
+        KnowledgeBaseId: !GetAtt KnowledgeBaseStack.Outputs.KnowledgeBaseId
+        ArtifactsBucket: !Ref ArtifactsBucket
+        ActionGroupLambdaRoleArn: !GetAtt FoundationStack.Outputs.ActionGroupLambdaRoleArn
+      TimeoutInMinutes: 20
+
+  # ─── Stack 4: Chat API ────────────────────────────────────────────────────────
+  ChatApiStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn: BedrockAgentStack
+    Properties:
+      TemplateURL: !Sub 'https://${TemplatesBucket}.s3.${AWS::Region}.amazonaws.com/infrastructure/chat-api.yaml'
+      Parameters:
+        ProjectName: !Ref ProjectName
+        AgentId: !GetAtt BedrockAgentStack.Outputs.AgentId
+        AgentAliasId: !GetAtt BedrockAgentStack.Outputs.AgentAliasId
+        ArtifactsBucket: !Ref ArtifactsBucket
+        ChatWebSocketLambdaRoleArn: !GetAtt FoundationStack.Outputs.ChatWebSocketLambdaRoleArn
+        SessionTableName: !GetAtt FoundationStack.Outputs.SessionTableName
+        ConversationTableName: !GetAtt FoundationStack.Outputs.ConversationTableName
+      TimeoutInMinutes: 15
+
+  # ─── Stack 5: Voice (Connect + Lex + Nova Sonic) ─────────────────────────────
+  VoiceStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn: BedrockAgentStack
+    Properties:
+      TemplateURL: !Sub 'https://${TemplatesBucket}.s3.${AWS::Region}.amazonaws.com/infrastructure/connect-voice.yaml'
+      Parameters:
+        ProjectName: !Ref ProjectName
+        AgentId: !GetAtt BedrockAgentStack.Outputs.AgentId
+        AgentAliasId: !GetAtt BedrockAgentStack.Outputs.AgentAliasId
+        ArtifactsBucket: !Ref ArtifactsBucket
+        NovaSonicLambdaRoleArn: !GetAtt FoundationStack.Outputs.NovaSonicLambdaRoleArn
+        ConnectLambdaRoleArn: !GetAtt FoundationStack.Outputs.ConnectLambdaRoleArn
+        SessionTableName: !GetAtt FoundationStack.Outputs.SessionTableName
+        ConversationTableName: !GetAtt FoundationStack.Outputs.ConversationTableName
+        AudioBucketName: !GetAtt FoundationStack.Outputs.AudioBucketName
+      TimeoutInMinutes: 20
+
+Outputs:
+  # Chat
+  ChatWebSocketEndpoint:
+    Description: 'WebSocket endpoint for chat channel'
+    Value: !GetAtt ChatApiStack.Outputs.WebSocketEndpoint
+
+  # Voice
+  LexBotId:
+    Description: 'Lex Bot ID to configure in Amazon Connect'
+    Value: !GetAtt VoiceStack.Outputs.LexBotId
+
+  LexBotAliasId:
+    Description: 'Lex Bot Alias ID to configure in Amazon Connect'
+    Value: !GetAtt VoiceStack.Outputs.LexBotAliasId
+
+  # Agent
+  AgentId:
+    Description: 'Bedrock Agent ID'
+    Value: !GetAtt BedrockAgentStack.Outputs.AgentId
+
+  AgentAliasId:
+    Description: 'Bedrock Agent Alias ID'
+    Value: !GetAtt BedrockAgentStack.Outputs.AgentAliasId
+
+  # Knowledge Base
+  KnowledgeBaseId:
+    Description: 'Bedrock Knowledge Base ID'
+    Value: !GetAtt KnowledgeBaseStack.Outputs.KnowledgeBaseId
+
+  # Foundation
+  KnowledgeBaseBucket:
+    Description: 'S3 bucket for knowledge base documents'
+    Value: !GetAtt FoundationStack.Outputs.KnowledgeBaseBucketName

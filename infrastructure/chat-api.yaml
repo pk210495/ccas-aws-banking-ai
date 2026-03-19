@@ -1,0 +1,264 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CCAS-AWS Banking AI — Chat Channel: WebSocket API Gateway + Lambda'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: ccas-banking
+
+  AgentId:
+    Type: String
+    Description: Bedrock Agent ID
+
+  AgentAliasId:
+    Type: String
+    Description: Bedrock Agent Alias ID
+
+  ArtifactsBucket:
+    Type: String
+    Description: S3 bucket for Lambda artifacts
+
+  ChatWebSocketLambdaRoleArn:
+    Type: String
+    Description: IAM Role ARN for chat WebSocket Lambda
+
+  SessionTableName:
+    Type: String
+    Description: DynamoDB session table name
+
+  ConversationTableName:
+    Type: String
+    Description: DynamoDB conversation table name
+
+Resources:
+
+  # ─── Lambda Functions ─────────────────────────────────────────────────────────
+  ConnectHandler:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-chat-connect'
+      Runtime: python3.12
+      Handler: connect.handler
+      Role: !Ref ChatWebSocketLambdaRoleArn
+      Timeout: 10
+      MemorySize: 256
+      Environment:
+        Variables:
+          SESSION_TABLE: !Ref SessionTableName
+          PROJECT_NAME: !Ref ProjectName
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: lambda/chat-websocket.zip
+
+  DisconnectHandler:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-chat-disconnect'
+      Runtime: python3.12
+      Handler: disconnect.handler
+      Role: !Ref ChatWebSocketLambdaRoleArn
+      Timeout: 10
+      MemorySize: 256
+      Environment:
+        Variables:
+          SESSION_TABLE: !Ref SessionTableName
+          PROJECT_NAME: !Ref ProjectName
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: lambda/chat-websocket.zip
+
+  MessageHandler:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-chat-message'
+      Runtime: python3.12
+      Handler: message.handler
+      Role: !Ref ChatWebSocketLambdaRoleArn
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          SESSION_TABLE: !Ref SessionTableName
+          CONVERSATION_TABLE: !Ref ConversationTableName
+          AGENT_ID: !Ref AgentId
+          AGENT_ALIAS_ID: !Ref AgentAliasId
+          PROJECT_NAME: !Ref ProjectName
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: lambda/chat-websocket.zip
+
+  # Provisioned concurrency for message handler to minimize cold starts
+  MessageHandlerVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref MessageHandler
+      Description: 'Production version with provisioned concurrency'
+
+  MessageHandlerAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref MessageHandler
+      FunctionVersion: !GetAtt MessageHandlerVersion.Version
+      Name: prod
+      ProvisionedConcurrencyConfig:
+        ProvisionedConcurrentExecutions: 2
+
+  # ─── WebSocket API Gateway ────────────────────────────────────────────────────
+  ChatWebSocketApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${ProjectName}-chat-ws'
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: '$request.body.action'
+      Description: 'WebSocket API for SecureBank chat'
+
+  # Integrations
+  ConnectIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ChatWebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub
+        - 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${Arn}/invocations'
+        - Arn: !GetAtt ConnectHandler.Arn
+
+  DisconnectIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ChatWebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub
+        - 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${Arn}/invocations'
+        - Arn: !GetAtt DisconnectHandler.Arn
+
+  MessageIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ChatWebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub
+        - 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${Arn}/invocations'
+        - Arn: !GetAtt MessageHandler.Arn
+
+  # Routes
+  ConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ChatWebSocketApi
+      RouteKey: '$connect'
+      AuthorizationType: NONE
+      Target: !Sub 'integrations/${ConnectIntegration}'
+
+  DisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ChatWebSocketApi
+      RouteKey: '$disconnect'
+      Target: !Sub 'integrations/${DisconnectIntegration}'
+
+  DefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ChatWebSocketApi
+      RouteKey: '$default'
+      Target: !Sub 'integrations/${MessageIntegration}'
+
+  SendMessageRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ChatWebSocketApi
+      RouteKey: 'sendMessage'
+      Target: !Sub 'integrations/${MessageIntegration}'
+
+  # Stage and Deployment
+  ChatApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref ChatWebSocketApi
+      StageName: prod
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
+      AccessLogSettings:
+        DestinationArn: !GetAtt ChatApiLogGroup.Arn
+      StageVariables:
+        ProjectName: !Ref ProjectName
+
+  ChatApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/${ProjectName}-chat-ws'
+      RetentionInDays: 30
+
+  # Lambda Permissions
+  ConnectHandlerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ConnectHandler
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ChatWebSocketApi}/*/*'
+
+  DisconnectHandlerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref DisconnectHandler
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ChatWebSocketApi}/*/*'
+
+  MessageHandlerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref MessageHandler
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ChatWebSocketApi}/*/*'
+
+  # ─── CloudWatch Alarms ────────────────────────────────────────────────────────
+  MessageHandlerErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-chat-errors'
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref MessageHandler
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+
+  MessageHandlerDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-chat-latency'
+      MetricName: Duration
+      Namespace: AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref MessageHandler
+      Statistic: p95
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 8000
+      ComparisonOperator: GreaterThanThreshold
+
+Outputs:
+  WebSocketEndpoint:
+    Value: !Sub 'wss://${ChatWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/prod'
+    Export:
+      Name: !Sub '${ProjectName}-ws-endpoint'
+
+  ChatApiId:
+    Value: !Ref ChatWebSocketApi
+    Export:
+      Name: !Sub '${ProjectName}-chat-api-id'
+
+  MessageHandlerArn:
+    Value: !GetAtt MessageHandler.Arn
+    Export:
+      Name: !Sub '${ProjectName}-chat-message-fn-arn'

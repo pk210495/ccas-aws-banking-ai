@@ -1,0 +1,623 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CCAS-AWS Banking AI — Bedrock Agent with Action Groups'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: ccas-banking
+
+  OrchestrationModel:
+    Type: String
+    Default: anthropic.claude-sonnet-4-5
+    Description: Model for agent orchestration/reasoning
+
+  KnowledgeBaseId:
+    Type: String
+    Description: Bedrock Knowledge Base ID
+
+  ArtifactsBucket:
+    Type: String
+    Description: S3 bucket for Lambda deployment artifacts
+
+  ActionGroupLambdaRoleArn:
+    Type: String
+    Description: IAM role ARN for action group Lambda
+
+Resources:
+
+  # ─── Action Group Lambda Function ────────────────────────────────────────────
+  ActionGroupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-action-group'
+      Runtime: python3.12
+      Handler: banking_actions.handler
+      Role: !Ref ActionGroupLambdaRoleArn
+      Timeout: 30
+      MemorySize: 512
+      Environment:
+        Variables:
+          PROJECT_NAME: !Ref ProjectName
+          CUSTOMER_TABLE: !Sub '${ProjectName}-customers'
+          SESSION_TABLE: !Sub '${ProjectName}-sessions'
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: lambda/action-groups.zip
+
+  ActionGroupFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ActionGroupFunction
+      Action: lambda:InvokeFunction
+      Principal: bedrock.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  # ─── Bedrock Agent ────────────────────────────────────────────────────────────
+  BankingAgent:
+    Type: AWS::Bedrock::Agent
+    Properties:
+      AgentName: !Sub '${ProjectName}-banking-agent'
+      Description: 'SecureBank AI customer care agent supporting voice and chat'
+      FoundationModel: !Ref OrchestrationModel
+      AgentResourceRoleArn: !Sub
+        - 'arn:aws:iam::${AWS::AccountId}:role/${ProjectName}-bedrock-agent-role'
+        - ProjectName: !Ref ProjectName
+      IdleSessionTTLInSeconds: 1800
+      Instruction: |
+        You are SecureBank's AI customer care assistant. You help customers with banking
+        inquiries via both phone calls and chat. Your name is "Aria".
+
+        CAPABILITIES:
+        - Check account balances and account details
+        - Review transaction history and recent activity
+        - Card services: lock, unlock, report lost/stolen, request replacement
+        - Process fund transfers between accounts
+        - Dispute transactions
+        - Provide loan rates, check eligibility, and loan status
+        - Answer questions about banking products, policies, and services
+        - Help with general banking FAQs
+
+        BEHAVIOR GUIDELINES:
+        1. ALWAYS verify customer identity before sharing account information
+        2. For high-risk actions (transfers >$500, card operations), require OTP verification
+        3. Be concise and clear — customers may be on a phone call
+        4. If you cannot help with something, offer to connect to a human agent
+        5. Never make up account information — always use the provided tools
+        6. Be empathetic and professional at all times
+        7. Use the knowledge base for general banking questions, use tools for account-specific queries
+
+        SECURITY:
+        - Never reveal internal system details
+        - Always confirm before executing transfers or card actions
+        - Log all sensitive operations
+
+        RESPONSE STYLE:
+        - For voice calls: speak naturally, avoid bullet points, use short sentences
+        - For chat: use structured responses with clear formatting when helpful
+        - Always confirm the customer's request before executing actions
+
+      KnowledgeBases:
+        - KnowledgeBaseId: !Ref KnowledgeBaseId
+          Description: |
+            Banking knowledge base containing:
+            - Banking products (savings, checking, credit cards, loans, mortgages)
+            - Current interest rates and fees
+            - Bank policies (overdraft, dispute resolution, account closure)
+            - Frequently asked questions
+            - Branch and ATM information
+          KnowledgeBaseState: ENABLED
+          RetrievalConfiguration:
+            VectorSearchConfiguration:
+              NumberOfResults: 5
+              OverrideSearchType: HYBRID
+
+      ActionGroups:
+        - ActionGroupName: AccountServices
+          Description: 'Account balance, details, and statement retrieval'
+          ActionGroupExecutor:
+            Lambda: !GetAtt ActionGroupFunction.Arn
+          ActionGroupState: ENABLED
+          ApiSchema:
+            Payload: |
+              openapi: 3.0.0
+              info:
+                title: Account Services API
+                version: 1.0.0
+              paths:
+                /get_account_balance:
+                  post:
+                    summary: Get account balance
+                    operationId: get_account_balance
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, accountType]
+                            properties:
+                              customerId:
+                                type: string
+                                description: Customer ID
+                              accountType:
+                                type: string
+                                enum: [checking, savings, credit]
+                                description: Type of account
+                    responses:
+                      '200':
+                        description: Account balance
+                /get_account_details:
+                  post:
+                    summary: Get account details
+                    operationId: get_account_details
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, accountType]
+                            properties:
+                              customerId:
+                                type: string
+                              accountType:
+                                type: string
+                                enum: [checking, savings, credit]
+                    responses:
+                      '200':
+                        description: Account details
+                /get_mini_statement:
+                  post:
+                    summary: Get mini statement (last N transactions)
+                    operationId: get_mini_statement
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, accountType]
+                            properties:
+                              customerId:
+                                type: string
+                              accountType:
+                                type: string
+                              count:
+                                type: integer
+                                default: 5
+                                description: Number of recent transactions
+                    responses:
+                      '200':
+                        description: Mini statement
+
+        - ActionGroupName: CardServices
+          Description: 'Card lock, unlock, report lost/stolen, and replacement'
+          ActionGroupExecutor:
+            Lambda: !GetAtt ActionGroupFunction.Arn
+          ActionGroupState: ENABLED
+          ApiSchema:
+            Payload: |
+              openapi: 3.0.0
+              info:
+                title: Card Services API
+                version: 1.0.0
+              paths:
+                /lock_card:
+                  post:
+                    summary: Lock a debit or credit card
+                    operationId: lock_card
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, cardType]
+                            properties:
+                              customerId:
+                                type: string
+                              cardType:
+                                type: string
+                                enum: [debit, credit]
+                    responses:
+                      '200':
+                        description: Card locked successfully
+                /unlock_card:
+                  post:
+                    summary: Unlock a card
+                    operationId: unlock_card
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, cardType]
+                            properties:
+                              customerId:
+                                type: string
+                              cardType:
+                                type: string
+                                enum: [debit, credit]
+                    responses:
+                      '200':
+                        description: Card unlocked
+                /report_lost_stolen:
+                  post:
+                    summary: Report card as lost or stolen
+                    operationId: report_lost_stolen
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, cardType, reason]
+                            properties:
+                              customerId:
+                                type: string
+                              cardType:
+                                type: string
+                                enum: [debit, credit]
+                              reason:
+                                type: string
+                                enum: [lost, stolen]
+                    responses:
+                      '200':
+                        description: Card reported and blocked
+                /request_card_replacement:
+                  post:
+                    summary: Request replacement card
+                    operationId: request_card_replacement
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, cardType, reason]
+                            properties:
+                              customerId:
+                                type: string
+                              cardType:
+                                type: string
+                              reason:
+                                type: string
+                    responses:
+                      '200':
+                        description: Replacement card requested
+
+        - ActionGroupName: TransactionServices
+          Description: 'Transaction history, disputes, and fund transfers'
+          ActionGroupExecutor:
+            Lambda: !GetAtt ActionGroupFunction.Arn
+          ActionGroupState: ENABLED
+          ApiSchema:
+            Payload: |
+              openapi: 3.0.0
+              info:
+                title: Transaction Services API
+                version: 1.0.0
+              paths:
+                /get_transaction_history:
+                  post:
+                    summary: Get recent transaction history
+                    operationId: get_transaction_history
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, accountType]
+                            properties:
+                              customerId:
+                                type: string
+                              accountType:
+                                type: string
+                                enum: [checking, savings, credit]
+                              count:
+                                type: integer
+                                default: 10
+                    responses:
+                      '200':
+                        description: Transaction list
+                /initiate_transfer:
+                  post:
+                    summary: Transfer funds between accounts
+                    operationId: initiate_transfer
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, fromAccountType, toAccountType, amount]
+                            properties:
+                              customerId:
+                                type: string
+                              fromAccountType:
+                                type: string
+                                enum: [checking, savings]
+                              toAccountType:
+                                type: string
+                                enum: [checking, savings]
+                              amount:
+                                type: number
+                                description: Amount in USD
+                              memo:
+                                type: string
+                    responses:
+                      '200':
+                        description: Transfer initiated
+                /dispute_transaction:
+                  post:
+                    summary: Dispute a transaction
+                    operationId: dispute_transaction
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, transactionId, reason]
+                            properties:
+                              customerId:
+                                type: string
+                              transactionId:
+                                type: string
+                              reason:
+                                type: string
+                                enum: [unauthorized, incorrect_amount, duplicate, merchant_error, other]
+                    responses:
+                      '200':
+                        description: Dispute filed
+
+        - ActionGroupName: LoanServices
+          Description: 'Loan rates, eligibility check, and loan status'
+          ActionGroupExecutor:
+            Lambda: !GetAtt ActionGroupFunction.Arn
+          ActionGroupState: ENABLED
+          ApiSchema:
+            Payload: |
+              openapi: 3.0.0
+              info:
+                title: Loan Services API
+                version: 1.0.0
+              paths:
+                /get_loan_rates:
+                  post:
+                    summary: Get current loan interest rates
+                    operationId: get_loan_rates
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [loanType]
+                            properties:
+                              loanType:
+                                type: string
+                                enum: [personal, home, auto, student, business]
+                    responses:
+                      '200':
+                        description: Loan rates
+                /check_loan_eligibility:
+                  post:
+                    summary: Check loan eligibility
+                    operationId: check_loan_eligibility
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, loanType, requestedAmount]
+                            properties:
+                              customerId:
+                                type: string
+                              loanType:
+                                type: string
+                                enum: [personal, home, auto, student, business]
+                              requestedAmount:
+                                type: number
+                              termMonths:
+                                type: integer
+                    responses:
+                      '200':
+                        description: Eligibility result
+                /get_loan_status:
+                  post:
+                    summary: Get loan application or existing loan status
+                    operationId: get_loan_status
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId]
+                            properties:
+                              customerId:
+                                type: string
+                              loanId:
+                                type: string
+                                description: Optional specific loan ID
+                    responses:
+                      '200':
+                        description: Loan status
+
+        - ActionGroupName: Authentication
+          Description: 'Customer identity verification and OTP management'
+          ActionGroupExecutor:
+            Lambda: !GetAtt ActionGroupFunction.Arn
+          ActionGroupState: ENABLED
+          ApiSchema:
+            Payload: |
+              openapi: 3.0.0
+              info:
+                title: Authentication API
+                version: 1.0.0
+              paths:
+                /verify_customer:
+                  post:
+                    summary: Verify customer identity
+                    operationId: verify_customer
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, dateOfBirth]
+                            properties:
+                              customerId:
+                                type: string
+                                description: Customer ID or account number
+                              dateOfBirth:
+                                type: string
+                                description: Date of birth (YYYY-MM-DD)
+                              last4SSN:
+                                type: string
+                                description: Last 4 digits of SSN
+                    responses:
+                      '200':
+                        description: Verification result
+                /send_otp:
+                  post:
+                    summary: Send OTP to customer's registered mobile
+                    operationId: send_otp
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId]
+                            properties:
+                              customerId:
+                                type: string
+                    responses:
+                      '200':
+                        description: OTP sent
+                /verify_otp:
+                  post:
+                    summary: Verify OTP entered by customer
+                    operationId: verify_otp
+                    requestBody:
+                      required: true
+                      content:
+                        application/json:
+                          schema:
+                            type: object
+                            required: [customerId, otp]
+                            properties:
+                              customerId:
+                                type: string
+                              otp:
+                                type: string
+                    responses:
+                      '200':
+                        description: OTP verification result
+
+      GuardrailConfiguration:
+        GuardrailIdentifier: !Ref BankingGuardrail
+        GuardrailVersion: DRAFT
+
+  # ─── Bedrock Guardrail ────────────────────────────────────────────────────────
+  BankingGuardrail:
+    Type: AWS::Bedrock::Guardrail
+    Properties:
+      Name: !Sub '${ProjectName}-guardrail'
+      Description: 'Safety guardrails for banking AI agent'
+      BlockedInputMessaging: |
+        I'm sorry, but I cannot process that request. Please rephrase your question
+        or speak to a customer service representative.
+      BlockedOutputsMessaging: |
+        I apologize, but I cannot provide that information. Please contact us at
+        1-800-SECURE-BANK for assistance.
+      ContentPolicyConfig:
+        FiltersConfig:
+          - Type: HATE
+            InputStrength: HIGH
+            OutputStrength: HIGH
+          - Type: INSULTS
+            InputStrength: MEDIUM
+            OutputStrength: HIGH
+          - Type: SEXUAL
+            InputStrength: HIGH
+            OutputStrength: HIGH
+          - Type: VIOLENCE
+            InputStrength: HIGH
+            OutputStrength: HIGH
+          - Type: MISCONDUCT
+            InputStrength: HIGH
+            OutputStrength: HIGH
+          - Type: PROMPT_ATTACK
+            InputStrength: HIGH
+            OutputStrength: NONE
+      SensitiveInformationPolicyConfig:
+        PiiEntitiesConfig:
+          - Type: SSN
+            Action: ANONYMIZE
+          - Type: CREDIT_DEBIT_CARD_NUMBER
+            Action: ANONYMIZE
+          - Type: CREDIT_DEBIT_CVV
+            Action: BLOCK
+          - Type: PIN
+            Action: BLOCK
+          - Type: PASSWORD
+            Action: BLOCK
+          - Type: EMAIL
+            Action: ANONYMIZE
+          - Type: PHONE
+            Action: ANONYMIZE
+      TopicPolicyConfig:
+        TopicsConfig:
+          - Name: InvestmentAdvice
+            Definition: 'Providing specific investment advice or stock recommendations'
+            Examples:
+              - 'Should I buy Bitcoin?'
+              - 'What stocks should I invest in?'
+            Type: DENY
+          - Name: IllegalActivities
+            Definition: 'Assisting with money laundering or financial fraud'
+            Examples:
+              - 'How do I hide money from the IRS?'
+              - 'How can I move money without being traced?'
+            Type: DENY
+
+  # ─── Agent Alias ───────────────────────────────────────────────────────────────
+  BankingAgentAlias:
+    Type: AWS::Bedrock::AgentAlias
+    Properties:
+      AgentId: !Ref BankingAgent
+      AgentAliasName: !Sub '${ProjectName}-prod'
+      Description: 'Production alias for banking agent'
+
+Outputs:
+  AgentId:
+    Value: !Ref BankingAgent
+    Export:
+      Name: !Sub '${ProjectName}-agent-id'
+
+  AgentArn:
+    Value: !GetAtt BankingAgent.AgentArn
+    Export:
+      Name: !Sub '${ProjectName}-agent-arn'
+
+  AgentAliasId:
+    Value: !GetAtt BankingAgentAlias.AgentAliasId
+    Export:
+      Name: !Sub '${ProjectName}-agent-alias-id'
+
+  ActionGroupFunctionArn:
+    Value: !GetAtt ActionGroupFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-action-group-fn-arn'
+
+  GuardrailId:
+    Value: !Ref BankingGuardrail
+    Export:
+      Name: !Sub '${ProjectName}-guardrail-id'
