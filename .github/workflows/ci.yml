@@ -14,4 +14,4 @@ jobs:
       - name: Unit tests (no AWS account needed)
         run: python -m pytest -q
       - name: Lint CloudFormation templates (errors fail the build)
-        run: cfn-lint --ignore-checks W infrastructure/*.yaml
+        run: cfn-lint --ignore-checks W -- infrastructure/*.yaml
