@@ -6,8 +6,10 @@ Routes to: AccountServices, CardServices, TransactionServices, LoanServices, Aut
 
 import json
 import logging
+import hmac
 import os
 import random
+import secrets
 import string
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -105,6 +107,7 @@ MOCK_TRANSACTIONS = {
 }
 
 OTP_STORE = {}  # In-memory OTP store (use DynamoDB/Redis in production)
+MAX_OTP_ATTEMPTS = 3
 
 
 # ─── Handler Router ───────────────────────────────────────────────────────────
@@ -645,17 +648,18 @@ def send_otp(customer_id, params, session_attrs):
     if not customer:
         return {'error': 'Customer not found.'}
 
-    otp = ''.join(random.choices(string.digits, k=6))
+    otp = ''.join(secrets.choice(string.digits) for _ in range(6))
     OTP_STORE[customer_id] = {
         'otp': otp,
+        'attempts': 0,
         'expires': (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
     }
 
     mobile = customer.get('mobile', 'your registered number')
     masked_mobile = mobile[-4:] if len(mobile) >= 4 else mobile
 
-    # In production: send SMS via SNS or Pinpoint
-    logger.info(f"OTP for {customer_id}: {otp}")  # Remove in production
+    # In production: send the SMS via Amazon SNS or End User Messaging. Never log the code itself.
+    logger.info("OTP issued for %s", customer_id)
 
     return {
         'sent': True,
@@ -684,7 +688,15 @@ def verify_otp(customer_id, params, session_attrs):
             'message': 'OTP has expired. Please request a new one.',
         }
 
-    if stored['otp'] == otp_input:
+    stored['attempts'] = stored.get('attempts', 0) + 1
+    if stored['attempts'] > MAX_OTP_ATTEMPTS:
+        del OTP_STORE[customer_id]
+        return {
+            'verified': False,
+            'message': 'Too many incorrect attempts. Please request a new OTP.',
+        }
+
+    if hmac.compare_digest(stored['otp'], str(otp_input)):
         del OTP_STORE[customer_id]
         return {
             'verified': True,

@@ -274,3 +274,15 @@ if __name__ == '__main__':
     print(f"Results: {passed} passed, {failed} failed out of {len(tests)} tests")
     print("=" * 56)
     sys.exit(1 if failed > 0 else 0)
+
+
+def test_otp_is_never_logged_and_locks_after_three_wrong_tries(caplog):
+    caplog.set_level('INFO')
+    banking_actions.send_otp('CUST001', {}, {})
+    code = banking_actions.OTP_STORE['CUST001']['otp']
+    assert code not in caplog.text
+    for _ in range(3):
+        assert banking_actions.verify_otp('CUST001', {'otp': '000000' if code != '000000' else '111111'}, {})['verified'] is False
+    # fourth try, even with the right code, is refused and the code is discarded
+    res = banking_actions.verify_otp('CUST001', {'otp': code}, {})
+    assert res['verified'] is False and 'CUST001' not in banking_actions.OTP_STORE

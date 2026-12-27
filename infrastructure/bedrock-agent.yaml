@@ -98,18 +98,8 @@ Resources:
 
       KnowledgeBases:
         - KnowledgeBaseId: !Ref KnowledgeBaseId
-          Description: |
-            Banking knowledge base containing:
-            - Banking products (savings, checking, credit cards, loans, mortgages)
-            - Current interest rates and fees
-            - Bank policies (overdraft, dispute resolution, account closure)
-            - Frequently asked questions
-            - Branch and ATM information
+          Description: 'Banking products, interest rates and fees, bank policies, FAQs, and branch and ATM information. Use it for any question about products or policies.'
           KnowledgeBaseState: ENABLED
-          RetrievalConfiguration:
-            VectorSearchConfiguration:
-              NumberOfResults: 5
-              OverrideSearchType: HYBRID
 
       ActionGroups:
         - ActionGroupName: AccountServices
@@ -559,11 +549,11 @@ Resources:
             OutputStrength: NONE
       SensitiveInformationPolicyConfig:
         PiiEntitiesConfig:
-          - Type: SSN
+          - Type: US_SOCIAL_SECURITY_NUMBER
             Action: ANONYMIZE
           - Type: CREDIT_DEBIT_CARD_NUMBER
             Action: ANONYMIZE
-          - Type: CREDIT_DEBIT_CVV
+          - Type: CREDIT_DEBIT_CARD_CVV
             Action: BLOCK
           - Type: PIN
             Action: BLOCK

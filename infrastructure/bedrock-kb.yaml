@@ -2,6 +2,10 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: 'CCAS-AWS Banking AI — Bedrock Knowledge Base with OpenSearch Serverless'
 
 Parameters:
+  BedrockKBRoleArn:
+    Type: String
+    Default: ''
+
   ProjectName:
     Type: String
     Default: ccas-banking
@@ -267,11 +271,6 @@ Resources:
           FixedSizeChunkingConfiguration:
             MaxTokens: !Ref ChunkSize
             OverlapPercentage: 10
-
-Parameters:
-  BedrockKBRoleArn:
-    Type: String
-    Default: ''
 
 Outputs:
   KnowledgeBaseId:

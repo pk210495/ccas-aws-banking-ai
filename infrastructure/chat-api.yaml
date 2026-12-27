@@ -241,7 +241,7 @@ Resources:
       Dimensions:
         - Name: FunctionName
           Value: !Ref MessageHandler
-      Statistic: p95
+      ExtendedStatistic: p95
       Period: 60
       EvaluationPeriods: 3
       Threshold: 8000
